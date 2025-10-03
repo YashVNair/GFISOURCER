@@ -62,6 +62,12 @@ class ProductSpider(scrapy.Spider):
                 callback=self.parse_playwright_page,
                 meta={"playwright": True}
             )
+        elif self.scraper_type == 'bigbasket':
+            yield scrapy.Request(
+                self.start_url,
+                callback=self.parse_bigbasket,
+                meta={"playwright": True}
+            )
         else:
             self.logger.error(f"Scraper type '{self.scraper_type}' is not supported for company '{self.company_name}'.")
 
@@ -139,3 +145,89 @@ class ProductSpider(scrapy.Spider):
                 item['last_updated'] = product.get('updated_at', '').split('T')[0]
                 item['notes'] = ""
                 yield item
+
+    def parse_bigbasket(self, response):
+        """
+        This parser handles the main BigBasket page, finding and following category links.
+        """
+        self.logger.info(f"Parsing BigBasket main page: {response.url}")
+
+        # Use a more specific selector to find the category links
+        category_links = response.css('ul.nav.navbar-nav.navbar-right a')
+        for category_link in category_links:
+            url = category_link.attrib.get('href')
+            if url and 'smart-baskets' not in url:
+                yield response.follow(
+                    url,
+                    callback=self.parse_bigbasket_product_list,
+                    meta={"playwright": True}
+                )
+
+    async def parse_bigbasket_product_list(self, response):
+        """
+        This parser handles the product listing page, scrolling to load all products
+        and then following links to each product page.
+        """
+        self.logger.info(f"Parsing BigBasket product list page: {response.url}")
+        page = response.meta["playwright_page"]
+
+        # Scroll to the bottom of the page to load all products
+        last_height = await page.evaluate("document.body.scrollHeight")
+        while True:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight);")
+            await page.wait_for_timeout(2000)  # Wait for products to load
+            new_height = await page.evaluate("document.body.scrollHeight")
+            if new_height == last_height:
+                break
+            last_height = new_height
+
+        # After scrolling, get the final page content and parse it
+        content = await page.content()
+        response = response.replace(body=content)
+
+        product_links = response.css('div.item.prod-deck.row.ng-scope a::attr(href)').getall()
+        for product_link in product_links:
+            yield response.follow(
+                product_link,
+                callback=self.parse_bigbasket_product,
+                meta={"playwright": True}
+            )
+
+    def parse_bigbasket_product(self, response):
+        """
+        This parser extracts data from a single BigBasket product page.
+        """
+        self.logger.info(f"Parsing BigBasket product page: {response.url}")
+
+        item = ProductItem()
+        item['product_name'] = response.css('h1.GrE04::text').get(default='').strip()
+        item['brand'] = response.css('a._2zpjg::text').get(default='').strip()
+        item['price_inr'] = response.css('td.MLeW6::text').re_first(r'[\d\.]+')
+        item['product_page'] = response.url
+        item['website'] = self.start_url
+        item['source_name'] = "BigBasket"
+        item['source_links'] = response.url
+
+        # Extract other details as available
+        details = response.css('div._2Z6Vt')
+        item['notes'] = details.css('div._2Z6Vt ::text').get(default='').strip()
+
+        # Set default values for fields not directly available
+        item['segment'] = "n/a"
+        item['positioning'] = "n/a"
+        item['animal_product_replicated'] = "n/a"
+        item['consumption_format'] = "n/a"
+        item['storage_condition'] = "n/a"
+        item['availability'] = "Active"
+        item['in_stock'] = 1
+        item['status'] = "Launched"
+        item['weight'] = 0
+        item['weight_unit'] = "g"
+        item['pack_size'] = ""
+        item['distribution_channels'] = "BigBasket"
+        item['channel'] = "Marketplace"
+        item['ingredients_list'] = ""
+        item['ingredient_count'] = 0
+        item['last_updated'] = ""
+
+        yield item
